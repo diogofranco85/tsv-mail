@@ -1,0 +1,49 @@
+import { test, expect } from "tsv:test"
+import { compose } from "./mime"
+import { MailMessage } from "./domain"
+
+function message(): MailMessage {
+  return { from: "sender@example.org", to: ["receiver@example.org"], subject: "café", text: "a\nb" }
+}
+
+test("plain message has UTC Date, CRLF wire lines and UTF-8 subject", () => {
+  const mail = compose(message())
+  expect(mail.from).toBe("sender@example.org")
+  expect(mail.to[0]).toBe("receiver@example.org")
+  expect(mail.data.startsWith("Date: ")).toBe(true)
+  expect(mail.data.includes(" +0000\r\n")).toBe(true)
+  expect(mail.data.includes("Subject: =?UTF-8?B?Y2Fmw6k=?=\r\n")).toBe(true)
+  expect(mail.data.endsWith("\r\n\r\nYQ0KYg==\r\n")).toBe(true)
+  expect(mail.data.split("\r\n").join("").includes("\n")).toBe(false)
+})
+
+test("alternatives close before the binary attachment", () => {
+  const m = message()
+  m.html = "<b>x</b>"
+  m.attachments = [{ filename: "sample.bin", contentType: "application/octet-stream", data: Uint8Array.from([0, 255, 128]) }]
+  const wire = compose(m).data
+  expect(wire.includes("--tsv-mixed\r\nContent-Type: multipart/alternative")).toBe(true)
+  expect(wire.includes("--tsv-alternative--\r\n--tsv-mixed\r\nContent-Type: application/octet-stream")).toBe(true)
+  expect(wire.endsWith("\r\n\r\nAP+A\r\n--tsv-mixed--\r\n")).toBe(true)
+})
+
+function errorOf(m: MailMessage): string {
+  try { compose(m) } catch (e) { return e.message }
+  return ""
+}
+
+test("reject unsafe headers, invalid envelope addresses and missing parts", () => {
+  const m = message()
+  m.subject = "subject\r\nother: value"
+  expect(errorOf(m)).toBe("Invalid subject")
+  m.subject = ""
+  for (const addr of ["a..b@example.org", "A <a@example.org>", "a@b\n", "a@-example.org"]) {
+    m.to = [addr]
+    expect(errorOf(m)).toBe("Invalid mailbox")
+  }
+  m.to = []
+  expect(errorOf(m)).toBe("Missing recipient")
+  m.to = [m.from]
+  m.text = null
+  expect(errorOf(m)).toBe("Missing body")
+})

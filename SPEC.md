@@ -1,0 +1,3 @@
+# Mail submission
+
+Mailer composes a MailMessage into a PreparedMail (SMTP envelope plus MIME data) before handing it to MailTransport. Composition has no network side effects. Support bare ASCII mailbox addresses, UTF-8 text/HTML, binary attachments and CRLF serialization. SMTP sends one message per connection, rejects header/command delimiters, requires authenticated TLS before AUTH PLAIN/LOGIN, reissues EHLO after STARTTLS, checks recipient responses before DATA and dot-stuffs DATA. Success means final server acceptance; never replay an ambiguous send. Test composition with an injected transport and submission on loopback only.

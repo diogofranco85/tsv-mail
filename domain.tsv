@@ -1,0 +1,11 @@
+/** In-memory attachment. No implicit filesystem access. */
+export interface Attachment { filename: string; contentType: string; data: Uint8Array }
+
+/** Message to compose. Supply at least one recipient and a text or HTML body. */
+export interface MailMessage { from: string; to: string[]; subject: string; text?: string; html?: string; attachments?: Attachment[] }
+
+/** Serialized CRLF message plus its delivery envelope. */
+export interface PreparedMail { from: string; to: string[]; data: string }
+
+/** Submission boundary; resolves on acceptance and rejects on failure. */
+export interface MailTransport { send(mail: PreparedMail): Promise<void> }

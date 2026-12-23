@@ -1,0 +1,115 @@
+import { connect, Socket, PemSource, TlsOptions } from "tsv:net"
+import { Regex } from "tsv:regex"
+import { PreparedMail, MailTransport } from "./domain"
+
+/** SMTP endpoint. Defaults to mandatory STARTTLS on 587 (465 for implicit TLS).
+ * ca replaces system roots; servername overrides the certificate name. */
+export interface SmtpOptions {
+  host: string
+  port?: number
+  security?: "starttls" | "tls" | "plain"
+  ca?: PemSource
+  servername?: string
+  auth?: { username: string; password: string; method?: "PLAIN" | "LOGIN" }
+}
+
+const atom = "[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
+const label = "[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+const address = new Regex(atom + "(\\." + atom + ")*@" + label + "(\\." + label + ")*")
+
+function mailbox(s: string): string {
+  if (s.length > 254 || !address.test(s)) { throw new Error("Invalid SMTP mailbox") }
+  return s
+}
+
+/** Consume exactly one bounded SMTP reply, never carrying surplus bytes to the next command. */
+async function reply(s: Socket, codes: string[]): Promise<string[]> {
+  let buf = ""
+  let code = ""
+  const lines: string[] = []
+  while (true) {
+    let end = buf.indexOf("\r\n")
+    if (end < 0) {
+      if (buf.length > 512) { throw new Error("Long SMTP reply") }
+      const part = await s.read()
+      if (part === null) { throw new Error("Unexpected SMTP EOF") }
+      buf += new TextDecoder().decode(part)
+      continue
+    }
+    const line = buf.slice(0, end)
+    buf = buf.slice(end + 2)
+    const current = line.slice(0, 3)
+    if (!codes.includes(current) || (code !== "" && current !== code) || end > 510 || lines.length >= 128 || line.includes("\n") || line.includes("\r")) { throw new Error("Unexpected SMTP reply: " + current) }
+    code = current
+    lines.push(line.slice(4).toUpperCase())
+    if (line.slice(3, 4) === "-") { continue }
+    if ((line.length > 3 && line.slice(3, 4) !== " ") || buf !== "") { throw new Error("Invalid SMTP reply boundary") }
+    return lines
+  }
+  throw new Error("Invalid SMTP reply")
+}
+
+async function command(s: Socket, text: string, codes: string[]): Promise<string[]> {
+  await s.write(text + "\r\n")
+  return await reply(s, codes)
+}
+
+/** Submits one envelope per connection. Never retries an ambiguous delivery. */
+export class SmtpTransport implements MailTransport {
+  constructor(private readonly options: SmtpOptions) {}
+
+  /** Resolves only after final DATA acceptance, not merely recipient acceptance. */
+  async send(mail: PreparedMail): Promise<void> {
+    const from = mailbox(mail.from)
+    const to: string[] = []
+    for (const r of mail.to) { to.push(mailbox(r)) }
+    if (to.length === 0) { throw new Error("Missing SMTP recipient") }
+    const lines = mail.data.split("\r\n")
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (line.includes("\r") || line.includes("\n") || line.includes("\x00")) { throw new Error("Invalid SMTP DATA") }
+      if (line.startsWith(".")) { lines[i] = "." + line }
+    }
+    const data = lines.join("\r\n") + (mail.data.endsWith("\r\n") || mail.data === "" ? "" : "\r\n") + ".\r\n"
+    const o = this.options
+    const mode = o.security ?? "starttls"
+    const host = o.host
+    const auth = o.auth
+    const method = auth?.method ?? "PLAIN"
+    const user = auth?.username ?? ""
+    const pass = auth?.password ?? ""
+    if (auth !== null && (mode === "plain" || user.includes("\x00") || pass.includes("\x00"))) { throw new Error("SMTP AUTH requires verified TLS and valid credentials") }
+    const tls: TlsOptions = { ca: o.ca, servername: o.servername, rejectUnauthorized: true }
+    const port = o.port ?? (mode === "tls" ? 465 : 587)
+    using s = await connect({ host, port })
+    if (mode === "tls") { await s.startTls(tls, host) }
+    await reply(s, ["220"])
+    let caps = await command(s, "EHLO localhost", ["250"])
+    if (mode === "starttls") {
+      if (!caps.slice(1).includes("STARTTLS")) { throw new Error("SMTP STARTTLS not advertised") }
+      await command(s, "STARTTLS", ["220"])
+      await s.startTls(tls, host)
+      caps = await command(s, "EHLO localhost", ["250"])
+    }
+    if (auth !== null) {
+      let offered = false
+      for (const cap of caps.slice(1)) {
+        if (cap.startsWith("AUTH ") && cap.split(" ").includes(method)) { offered = true }
+      }
+      if (!s.encrypted || !offered) { throw new Error("SMTP AUTH unavailable") }
+      if (method === "LOGIN") {
+        await command(s, "AUTH LOGIN", ["334"])
+        await command(s, Buffer.from(user).toString("base64"), ["334"])
+        await command(s, Buffer.from(pass).toString("base64"), ["235"])
+      } else {
+        await command(s, "AUTH PLAIN " + Buffer.from("\x00" + user + "\x00" + pass).toString("base64"), ["235"])
+      }
+    }
+    await command(s, "MAIL FROM:<" + from + ">", ["250"])
+    for (const r of to) { await command(s, "RCPT TO:<" + r + ">", ["250", "251", "252"]) }
+    await command(s, "DATA", ["354"])
+    await s.write(data)
+    await reply(s, ["250"])
+    try { await s.write("QUIT\r\n") } catch { /* Already accepted. */ }
+  }
+}

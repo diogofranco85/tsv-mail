@@ -1,0 +1,86 @@
+import { test, expect } from "tsv:test"
+import { listen, Socket } from "tsv:net"
+import { SmtpOptions, SmtpTransport } from "./smtp"
+import { PreparedMail } from "./domain"
+
+// Public localhost-only test identity, never trusted outside these tests.
+const cert = `-----BEGIN CERTIFICATE-----
+MIIBlTCCATugAwIBAgIUNTdnED2EXisFaS1V9zzMCCRXqI8wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyMzE3MjMwOFoYDzIxMjYxMTI5
+MTcyMzA4WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAT/1EuBnLryYO4GaHbNjtP2QJWROuPrLsC+HZvKLAXSL4VzqgmC0tiN
+nidtWbbA3lMbZjTT2GneuvYsy8U9rk0Go2kwZzAdBgNVHQ4EFgQUkW9X6YdDo7iR
+0MU4p36Akq2PVlUwHwYDVR0jBBgwFoAUkW9X6YdDo7iR0MU4p36Akq2PVlUwDwYD
+VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID
+SAAwRQIgQW9rQn47tuqYQstJSeimGAHQoRp7Rct2ywVnHO0os2oCIQCsDHzLoQK4
+FGyulWbtOWUIlKtUjT8c/qBsmmkW4XDBjw==
+-----END CERTIFICATE-----`
+const key = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgPzT6CNmsrMnAPEC4
+uh9x90uDIzwNA2GOkeWP79acLJ6hRANCAAT/1EuBnLryYO4GaHbNjtP2QJWROuPr
+LsC+HZvKLAXSL4VzqgmC0tiNnidtWbbA3lMbZjTT2GneuvYsy8U9rk0G
+-----END PRIVATE KEY-----`
+
+const host = "127.0.0.1"
+const mail: PreparedMail = { from: "a@x", to: ["b@y", "c@z"], data: ".first\r\n.\r\n..last" }
+
+async function receive(s: Socket, wanted: string): Promise<void> {
+  let got = ""
+  while (got.length < wanted.length) {
+    const bytes = await s.read()
+    if (bytes === null) { break }
+    got += new TextDecoder().decode(bytes)
+  }
+  expect(got).toBe(wanted)
+}
+
+async function exchange(s: Socket, text: string, response: string): Promise<void> {
+  await receive(s, text + "\r\n")
+  await s.write(response + "\r\n")
+}
+
+async function submit(o: SmtpOptions, m: PreparedMail): Promise<string> {
+  try { await new SmtpTransport(o).send(m); return "accepted" } catch (e) { return String(e) }
+}
+
+async function session(mode: "plain" | "tls" | "starttls", refuse: boolean): Promise<void> {
+  using listener = mode === "tls" ? listen({ hostname: host, tls: { cert, key } }) : listen({ hostname: host })
+  const o: SmtpOptions = { host, port: listener.port, security: mode, ca: cert, servername: "localhost" }
+  if (mode === "tls") { o.auth = { username: "u", password: "p" } }
+  const result = submit(o, mail)
+  const sock = await listener.accept()
+  if (sock === null) { throw new Error("missing connection") }
+  using s = sock
+  await s.write("220 ready\r\n")
+  await exchange(s, "EHLO localhost", "250-hi\r\n250-AUTH PLAIN\r\n250 STARTTLS")
+  if (mode === "starttls") {
+    await exchange(s, "STARTTLS", "220 ready\r\n250 stale")
+    expect((await result).includes("boundary")).toBe(true)
+    return
+  }
+  if (mode === "tls") { await exchange(s, "AUTH PLAIN AHUAcA==", "235 ok") }
+  await exchange(s, "MAIL FROM:<a@x>", "250 ok")
+  await exchange(s, "RCPT TO:<b@y>", "251 ok")
+  await exchange(s, "RCPT TO:<c@z>", refuse ? "550 refused" : "250 ok")
+  if (refuse) {
+    expect((await result).includes("550")).toBe(true)
+    expect((await s.read()) === null).toBe(true)
+    return
+  }
+  await exchange(s, "DATA", "354 go")
+  await exchange(s, "..first\r\n..\r\n...last\r\n.", "250 queued")
+  expect(await result).toBe("accepted")
+}
+
+test("implicit TLS verifies the localhost identity before AUTH PLAIN and stuffs DATA", async () => { await session("tls", false) })
+test("refused second recipient prevents DATA", async () => { await session("plain", true) })
+test("surplus STARTTLS plaintext is rejected", async () => { await session("starttls", false) })
+test("arbitrary prepared mail and plaintext AUTH are validated before connect", async () => {
+  const o: SmtpOptions = { host, port: 1, security: "plain" }
+  for (const data of ["a\n.", "a\r.", "a\x00b"]) {
+    expect((await submit(o, { from: mail.from, to: mail.to, data })).includes("Invalid SMTP DATA")).toBe(true)
+  }
+  expect((await submit(o, { from: mail.from, to: ["a@b>\r\nDATA"], data: "" })).includes("mailbox")).toBe(true)
+  o.auth = { username: "u", password: "p" }
+  expect((await submit(o, mail)).includes("verified TLS")).toBe(true)
+})

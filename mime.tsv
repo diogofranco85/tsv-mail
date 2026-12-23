@@ -1,0 +1,95 @@
+import { MailMessage, PreparedMail } from "./domain"
+import { Buffer } from "tsv:buffer"
+
+const nl = "\r\n"
+const alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+function allowed(s: string, chars: string): boolean {
+  if (s.length === 0) { return false }
+  for (const c of s) { if (!chars.includes(c)) { return false } }
+  return true
+}
+
+function mailbox(s: string): void {
+  const p = s.split("@")
+  if (p.length !== 2 || s.length > 254 || p[0].length > 64) { throw new Error("Invalid mailbox") }
+  for (const atom of p[0].split(".")) {
+    if (!allowed(atom, alpha + "!#$%&'*+-/=?^_`{|}~")) { throw new Error("Invalid mailbox") }
+  }
+  for (const label of p[1].split(".")) {
+    if (!allowed(label, alpha + "-") || label.length > 63 || label.startsWith("-") || label.endsWith("-")) { throw new Error("Invalid mailbox") }
+  }
+}
+
+function subject(s: string): string {
+  let encode = s.length > 68 || s.includes("=?")
+  for (const c of s) {
+    const n = c.charCodeAt(0)
+    if (n < 32 || n === 127) { throw new Error("Invalid subject") }
+    if (n > 126) { encode = true }
+  }
+  if (!encode) { return s }
+  const words: string[] = []
+  let chunk = ""
+  for (const c of s) {
+    if (Buffer.byteLength(chunk + c) > 42) {
+      words.push("=?UTF-8?B?" + Buffer.from(chunk).toString("base64") + "?=")
+      chunk = ""
+    }
+    chunk += c
+  }
+  words.push("=?UTF-8?B?" + Buffer.from(chunk).toString("base64") + "?=")
+  return words.join(nl + " ")
+}
+
+function leaf(headers: string, bytes: Buffer): string {
+  const b64 = bytes.toString("base64")
+  const lines: string[] = []
+  for (let i = 0; i < b64.length; i += 76) { lines.push(b64.slice(i, i + 76)) }
+  return "Content-Type: " + headers + nl + "Content-Transfer-Encoding: base64" + nl + nl + lines.join(nl)
+}
+
+function multipart(kind: string, parts: string[]): string {
+  const boundary = "tsv-" + kind
+  const marker = nl + "--" + boundary
+  return "Content-Type: multipart/" + kind + "; boundary=\"" + boundary + "\"" + nl + marker + nl + parts.join(marker + nl) + marker + "--"
+}
+
+/** Compose in memory without SMTP dot-stuffing. Accepts bare ASCII dot-atom
+ * mailboxes with DNS labels, control-free subjects, and text and/or HTML.
+ * Attachment filenames are ASCII letters, digits, spaces, dots, '_' or '-'
+ * (1-255 characters); media types are bare type/subtype without parameters. */
+export function compose(message: MailMessage): PreparedMail {
+  mailbox(message.from)
+  if (message.to.length === 0) { throw new Error("Missing recipient") }
+  for (const addr of message.to) { mailbox(addr) }
+  const bodies: string[] = []
+  const text = message.text
+  const html = message.html
+  if (text !== null) { bodies.push(textPart("plain", text)) }
+  if (html !== null) { bodies.push(textPart("html", html)) }
+  if (bodies.length === 0) { throw new Error("Missing body") }
+  let body = bodies.length === 1 ? bodies[0] : multipart("alternative", bodies)
+  const files = message.attachments
+  if (files !== null && files.length > 0) {
+    const parts = [body]
+    for (const file of files) {
+      const t = file.contentType.split("/")
+      const token = alpha + "!#$&^_.+-"
+      if (t.length !== 2 || !allowed(t[0], token) || !allowed(t[1], token) || file.contentType.length > 255) { throw new Error("Invalid media type") }
+      if (!allowed(file.filename, alpha + " ._-") || file.filename.length > 255) { throw new Error("Invalid filename") }
+      parts.push(leaf(file.contentType + nl + "Content-Disposition: attachment; filename=\"" + file.filename + "\"", Buffer.from(file.data)))
+    }
+    body = multipart("mixed", parts)
+  }
+  const d = new Date()
+  const months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")
+  const date = String(d.getUTCDate()) + " " + months[d.getUTCMonth()] + " " + String(d.getUTCFullYear()) + " " + d.toISOString().slice(11, 19) + " +0000"
+  const data = ["Date: " + date, "From: " + message.from, "To: " + message.to.join("," + nl + " "), "Subject: " + subject(message.subject), "MIME-Version: 1.0", body].join(nl) + nl
+  return { from: message.from, to: message.to.slice(0), data: data }
+}
+
+function textPart(kind: string, s: string): string {
+  const canonical = s.split(nl).join("\n").split("\r").join("\n").split("\n").join(nl)
+  return leaf("text/" + kind + "; charset=UTF-8", Buffer.from(canonical))
+}

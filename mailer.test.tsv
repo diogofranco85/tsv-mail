@@ -1,0 +1,13 @@
+import { test, expect } from "tsv:test"
+import { Mailer, MailTransport, PreparedMail } from "./index"
+
+class Capture implements MailTransport {
+  data: string = ""
+  async send(mail: PreparedMail): Promise<void> { this.data = mail.data }
+}
+
+test("submit composed mail without a socket", async () => {
+  const capture = new Capture()
+  await new Mailer(capture).send({ from: "a@example.org", to: ["b@example.org"], subject: "Receipt", text: "Paid" })
+  expect(capture.data).toContain("MIME-Version: 1.0")
+})

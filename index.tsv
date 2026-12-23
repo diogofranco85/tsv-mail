@@ -1,0 +1,12 @@
+import { MailMessage, MailTransport } from "./domain"
+import { compose } from "./mime"
+export { Attachment, MailMessage, PreparedMail, MailTransport } from "./domain"
+export { compose }
+export { SmtpTransport, SmtpOptions } from "./smtp"
+
+/** Compose and submit mail through an injected transport. */
+export final class Mailer {
+  constructor(private transport: MailTransport) {}
+  /** Resolves when the transport accepts the message, not on delivery to the inbox. */
+  async send(message: MailMessage): Promise<void> { await this.transport.send(compose(message)) }
+}
