@@ -1,6 +1,6 @@
 {
   "name": "diogofranco85/tsv-mail",
   "version": "0.1.0",
-  "repository": "ghcr.io/diogofranco85/tsv-mail",
+  "repository": "github.com/diogofranco85/tsv-mail",
   "tsv": { "outDir": "./dist", "dependencies": {}, "permissions": { "profiles": { "test": { "net": ["127.0.0.1", "localhost"] } } } }
 }
